@@ -159,6 +159,66 @@ class BotFlowTests(unittest.TestCase):
         self.assertTrue(msg["markup"].get("is_persistent"))
         self.assertNotIn(BTN_ADMIN, self.reply_buttons(msg))
 
+    def test_pix_only_mode_hides_stars_and_redirects_old_buttons(self) -> None:
+        cfg = Config(
+            bot_token="123:test",
+            admin_ids={1},
+            channel_id=-100999,
+            plan_name="Acesso aos vídeos",
+            price_brl_cents=1500,
+            price_stars=100,
+            subscription_days=30,
+            invite_ttl_hours=24,
+            payment_methods=("pix",),
+            pix_key="loja@exemplo.com",
+            pix_name="Loja Teste",
+            pix_city="Sao Paulo",
+            db_path=os.path.join(self.tmp.name, "pixonly.db"),
+            expiry_check_seconds=60,
+        )
+        bot = VideoSalesBot(cfg)
+        api = FakeAPI()
+        bot.api = api
+
+        def send(uid: int, text: str) -> None:
+            bot.handle_message(
+                {"chat": {"id": uid, "type": "private"}, "from": self.user(uid), "text": text}
+            )
+
+        send(1, "/start")
+        msg = api.messages[-1]
+        reply = [btn["text"] for row in msg["markup"]["keyboard"] for btn in row]
+        self.assertIn(BTN_PIX, reply)
+        self.assertNotIn(BTN_STARS, reply)
+        self.assertNotIn("⭐", msg["text"])
+
+        # Teclados antigos com botão de Stars são redirecionados para o Pix.
+        send(1, BTN_STARS)
+        self.assertTrue(
+            any("Stars foi desativado" in m["text"] for m in api.messages if m["chat_id"] == 1)
+        )
+        self.assertNotIn(
+            BTN_STARS,
+            [btn["text"] for row in api.messages[-1]["markup"]["keyboard"] for btn in row],
+        )
+
+        bot.handle_callback({
+            "id": "cb-old-stars",
+            "from": self.user(10),
+            "data": "pay:stars",
+            "message": {"chat": {"id": 10, "type": "private"}, "message_id": 1},
+        })
+        self.assertTrue(
+            any("Stars foi desativado" in m["text"] for m in api.messages if m["chat_id"] == 10)
+        )
+        self.assertEqual(api.invoices, [])
+
+        send(1, BTN_ADMIN)
+        panel = api.messages[-1]["text"]
+        self.assertIn("Total em Pix", panel)
+        self.assertNotIn("Total em Stars", panel)
+        self.assertNotIn("/refund", panel)
+
     def test_reply_keyboard_buttons_work_without_typing(self) -> None:
         self.send_text(10, "/start")
         self.send_text(10, BTN_START)

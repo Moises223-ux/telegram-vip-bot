@@ -343,6 +343,13 @@ class VideoSalesBot:
             self.start_pix_purchase(user_id, user)
             return True
         if text == BTN_STARS:
+            if not self.cfg.stars_enabled:
+                self.safe_send(
+                    chat_id,
+                    "⭐ O pagamento em Stars foi desativado. Agora é só pelo Pix! 💠",
+                )
+                self.send_start(chat_id, user_id)
+                return True
             if user_id not in self.cfg.admin_ids and self.db.has_recent_pending(user_id, "stars", 600):
                 self.safe_send(
                     chat_id,
@@ -490,10 +497,18 @@ class VideoSalesBot:
         if self.cfg.pix_enabled:
             mode = "Pix automático (Mercado Pago)" if self.cfg.pix_auto else "Pix manual (confirmação do admin)"
             methods.append(f"{mode} — {fmt_brl(self.cfg.price_brl_cents)}")
+        stars_lines = (
+            f"⭐ Total em Stars: <b>{stats['stars_total']}</b>\n"
+            if self.cfg.stars_enabled else ""
+        )
+        refund_cmd = (
+            "/refund &lt;pedido&gt; — estornar pagamento em Stars\n"
+            if self.cfg.stars_enabled else ""
+        )
         text = (
             "🛠 <b>Painel do administrador</b>\n\n"
             f"💰 Vendas pagas: <b>{stats['paid_orders']}</b>\n"
-            f"⭐ Total em Stars: <b>{stats['stars_total']}</b>\n"
+            f"{stars_lines}"
             f"💠 Total em Pix: <b>{fmt_brl(stats['brl_cents_total'])}</b>\n"
             f"👥 Acessos ativos: <b>{stats['active_users']}</b>\n"
             f"⏳ Pix pendentes: <b>{stats['pending_pix']}</b>\n\n"
@@ -508,7 +523,7 @@ class VideoSalesBot:
             "/grant &lt;user_id&gt; [dias] — liberar acesso manualmente (0 = vitalício)\n"
             "/revoke &lt;user_id&gt; — remover acesso e retirar do canal\n"
             "/link &lt;user_id&gt; — gerar novo link de acesso\n"
-            "/refund &lt;pedido&gt; — estornar pagamento em Stars\n"
+            f"{refund_cmd}"
             "/stats — mesmas estatísticas"
         )
         self.safe_send(chat_id, text)
@@ -1219,6 +1234,13 @@ class VideoSalesBot:
             self.db.upsert_user(user_id, user.get("username"), user.get("first_name"))
             if data == "pay:stars":
                 self.api.answer_callback_query(cb_id)
+                if not self.cfg.stars_enabled:
+                    self.safe_send(
+                        user_id,
+                        "⭐ O pagamento em Stars foi desativado. Agora é só pelo Pix! 💠",
+                    )
+                    self.send_start(user_id, user_id)
+                    return
                 if user_id not in self.cfg.admin_ids and self.db.has_recent_pending(user_id, "stars", 600):
                     # Evita várias faturas pendentes criadas por cliques repetidos.
                     self.safe_send(user_id, "Você já tem um pagamento em Stars em aberto. Use a fatura enviada acima. 👆")
