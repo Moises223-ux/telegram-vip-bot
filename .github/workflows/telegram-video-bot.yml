@@ -1,0 +1,51 @@
+name: Telegram VIP Bot (24h grátis)
+
+# Mantém o bot rodando em blocos de ~5h40. O agendamento de hora em hora
+# deixa sempre um job pendente no grupo de concorrência; quando o job atual
+# termina, o próximo começa em instantes e assume o polling.
+on:
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: telegram-vip-bot
+  cancel-in-progress: false
+
+jobs:
+  bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Baixar o repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependências do bot
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Gravar .env a partir do secret do GitHub
+        env:
+          BOT_ENV_B64: ${{ secrets.BOT_ENV_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${BOT_ENV_B64:-}" ]; then
+            echo "::error::Cadastre o secret BOT_ENV_B64 no repositório (conteúdo do .env em base64)."
+            exit 1
+          fi
+          printf '%s' "$BOT_ENV_B64" | base64 -d > .env
+          chmod 600 .env
+
+      - name: Rodar bot com estado persistente
+        run: |
+          chmod +x ci/github_run.sh
+          ./ci/github_run.sh

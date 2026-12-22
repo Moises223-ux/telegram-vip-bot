@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+data/
+bot.log
+bot.pid
+bot_child.pid
+.supervisor.lock
+.supervisor.pid
+supervisor.log
