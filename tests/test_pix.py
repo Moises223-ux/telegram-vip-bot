@@ -1,6 +1,7 @@
+import io
 import unittest
 
-from pix import build_pix_payload, crc16_ccitt, sanitize_txid
+from pix import anonymize_brcode, build_pix_payload, crc16_ccitt, sanitize_txid
 
 
 class PixPayloadTests(unittest.TestCase):
@@ -46,6 +47,55 @@ class PixPayloadTests(unittest.TestCase):
         self.assertEqual(sanitize_txid("PIX-AB12"), "PIXAB12")
         self.assertEqual(sanitize_txid("***"), "***")
         self.assertEqual(sanitize_txid("a" * 40), "A" * 25)
+
+    def test_anonymize_brcode_removes_name_and_city(self) -> None:
+        payload = build_pix_payload(
+            key="chave@exemplo.com",
+            name="José da Silva",
+            city="São Paulo",
+            amount_cents=2990,
+            txid="PIX-AB12",
+        )
+        anonymous = anonymize_brcode(payload)
+        fields = parse_tlv(anonymous)
+        original = parse_tlv(payload)
+        self.assertEqual(fields["59"], "PIX")
+        self.assertEqual(fields["60"], "BRASIL")
+        self.assertNotIn("JOSE", anonymous)
+        self.assertNotIn("SAO PAULO", anonymous)
+        self.assertEqual(anonymous[-4:], crc16_ccitt(anonymous[:-4]))
+        for tag in ("00", "26", "52", "53", "54", "58", "62"):
+            self.assertEqual(fields[tag], original[tag])
+
+    def test_anonymize_invalid_brcode_raises(self) -> None:
+        with self.assertRaises(ValueError):
+            anonymize_brcode("nao-e-um-brcode")
+        with self.assertRaises(ValueError):
+            anonymize_brcode("")
+
+    def test_qr_png_is_small_with_white_margin(self) -> None:
+        from bot import qr_png
+
+        payload = build_pix_payload(
+            key="chave@exemplo.com",
+            name="Loja",
+            city="Rio",
+            amount_cents=2990,
+            txid="PIX-AB12",
+        )
+        png = qr_png(payload)
+        self.assertIsNotNone(png)
+        try:
+            from PIL import Image, ImageChops
+        except ImportError:
+            self.skipTest("Pillow não instalado")
+        image = Image.open(io.BytesIO(png))
+        self.assertEqual(image.size, (640, 640))
+        bbox = ImageChops.difference(image, Image.new("RGB", image.size, "white")).getbbox()
+        self.assertIsNotNone(bbox)
+        qr_width = bbox[2] - bbox[0]
+        self.assertGreater(qr_width, 150)
+        self.assertLess(qr_width, image.width * 0.6)
 
 
 def parse_tlv(data: str) -> dict[str, str]:

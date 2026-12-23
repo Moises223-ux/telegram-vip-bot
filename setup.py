@@ -367,8 +367,10 @@ def main() -> int:
     existing = read_env_file(ENV_PATH)
     if existing.get("PIX_KEY") == "chave-pix@exemplo.com":
         existing["PIX_KEY"] = ""
-    if existing.get("PIX_NAME") == "SEU NOME":
-        existing["PIX_NAME"] = "VENDEDOR"
+    if existing.get("PIX_NAME") in ("SEU NOME", "VENDEDOR"):
+        existing["PIX_NAME"] = "PIX"
+    if existing.get("PIX_CITY") == "SAO PAULO":
+        existing["PIX_CITY"] = "BRASIL"
     if ENV_PATH.exists():
         print(f"Encontrei um .env existente; os valores atuais serão as sugestões padrão.\n")
 
@@ -522,8 +524,8 @@ def main() -> int:
         "PIX_EXPIRATION_MINUTES": existing.get("PIX_EXPIRATION_MINUTES", "30"),
         "DB_PATH": existing.get("DB_PATH", "data/bot.db"),
         "EXPIRY_CHECK_SECONDS": existing.get("EXPIRY_CHECK_SECONDS", "300"),
-        "PIX_NAME": existing.get("PIX_NAME", "VENDEDOR"),
-        "PIX_CITY": existing.get("PIX_CITY", "SAO PAULO"),
+        "PIX_NAME": "PIX",
+        "PIX_CITY": "BRASIL",
         "PIX_KEY": existing.get("PIX_KEY", ""),
         "MERCADOPAGO_ACCESS_TOKEN": existing.get("MERCADOPAGO_ACCESS_TOKEN", ""),
     }
@@ -557,8 +559,8 @@ def main() -> int:
         env_updates["PIX_MODE"] = "manual"
         env_updates["MERCADOPAGO_ACCESS_TOKEN"] = ""
         env_updates["PIX_KEY"] = ask("Chave Pix (aleatória, e-mail, CPF/CNPJ ou telefone)", env_updates["PIX_KEY"], required=True)
-        env_updates["PIX_NAME"] = ask("Nome do recebedor no Pix (sem acentos, até 25)", env_updates["PIX_NAME"])
-        env_updates["PIX_CITY"] = ask("Cidade do recebedor no Pix (sem acentos, até 15)", env_updates["PIX_CITY"])
+        env_updates["PIX_NAME"] = "PIX"
+        env_updates["PIX_CITY"] = "BRASIL"
         if price_stars > 0:
             env_updates["PAYMENT_METHODS"] = "stars,pix"
         else:

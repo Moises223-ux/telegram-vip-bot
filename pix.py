@@ -29,6 +29,68 @@ def _ascii_upper(value: str, max_len: int) -> str:
     return cleaned[:max_len].strip() or "NA"
 
 
+GENERIC_NAME = "PIX"
+GENERIC_CITY = "BRASIL"
+
+
+def parse_tlv(data: str) -> list[tuple[str, str]]:
+    """Lê os campos TLV de um BR Code (topo)."""
+    fields: list[tuple[str, str]] = []
+    i = 0
+    while i + 4 <= len(data):
+        field_id = data[i : i + 2]
+        length_text = data[i + 2 : i + 4]
+        if not field_id.isdigit() or not length_text.isdigit():
+            raise ValueError("TLV inválido")
+        length = int(length_text)
+        value = data[i + 4 : i + 4 + length]
+        if len(value) != length:
+            raise ValueError("TLV truncado")
+        fields.append((field_id, value))
+        i += 4 + length
+    if i != len(data) or not fields:
+        raise ValueError("TLV inválido")
+    return fields
+
+
+def anonymize_brcode(
+    code: str,
+    *,
+    name: str = GENERIC_NAME,
+    city: str = GENERIC_CITY,
+) -> str:
+    """Troca nome/cidade do recebedor por valores genéricos e recalcula o CRC.
+
+    O nome e a cidade ficam embutidos no BR Code (campos 59/60) e podem expor
+    o titular da conta. Mantemos os demais campos (chave, valor, txid/URL)
+    intactos para o pagamento continuar funcionando. Se o BR Code não puder
+    ser lido, levanta ValueError para nunca enviar o original com dados reais.
+    """
+    code = (code or "").strip()
+    if not code:
+        raise ValueError("BR Code Pix vazio")
+    fields = parse_tlv(code)
+    if fields[0][0] != "00":
+        raise ValueError("BR Code Pix inválido")
+    anonymized: list[tuple[str, str]] = []
+    inserted = False
+    for field_id, value in fields:
+        if field_id in ("59", "60", "63"):
+            continue
+        if field_id == "62" and not inserted:
+            anonymized.append(("59", _ascii_upper(name, 25)))
+            anonymized.append(("60", _ascii_upper(city, 15)))
+            inserted = True
+        anonymized.append((field_id, value))
+    if not inserted:
+        anonymized.append(("59", _ascii_upper(name, 25)))
+        anonymized.append(("60", _ascii_upper(city, 15)))
+    body = "".join(_field(field_id, value) for field_id, value in anonymized)
+    if not body.endswith("6304"):
+        body += "6304"
+    return body + crc16_ccitt(body)
+
+
 def sanitize_txid(value: str) -> str:
     """O txid do Pix aceita somente letras, números e até 25 caracteres."""
     cleaned = re.sub(r"[^A-Za-z0-9]", "", value).upper()

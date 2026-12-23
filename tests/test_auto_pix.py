@@ -1,5 +1,7 @@
+import html
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -10,6 +12,7 @@ from unittest.mock import patch
 from bot import VideoSalesBot
 from config import Config, load_config
 from mercadopago import MercadoPagoError
+from pix import build_pix_payload
 
 
 class FakeMP:
@@ -27,14 +30,21 @@ class FakeMP:
         pid = str(self.next_id)
         self.next_id += 1
         self.statuses[pid] = "pending"
+        code = build_pix_payload(
+            key="80c825b7-c1ce-485c-a8c4-58898b5e0583",
+            name="Cleide Pereira",
+            city="Sao Paulo",
+            amount_cents=kwargs.get("amount_cents", 2990),
+            txid=f"MPQR{pid}",
+        )
         return {
             "id": int(pid),
             "status": "pending",
             "date_of_expiration": "2030-01-01T12:00:00.000-03:00",
             "point_of_interaction": {
                 "transaction_data": {
-                    "qr_code": "000201FAKEPIX" + pid,
-                    "qr_code_base64": "",
+                    "qr_code": code,
+                    "qr_code_base64": "ZmFrZS1xci1pbWFnZQ==",
                     "ticket_url": "https://mp.example/ticket/" + pid,
                 }
             },
@@ -136,13 +146,79 @@ class AutoPixTests(unittest.TestCase):
         self.assertIn("user10", created["payer_email"])
         self.assertEqual(created["expiration_minutes"], 30)
 
-        pix_msg = self.messages_to(10)[-1]
-        self.assertIn("000201FAKEPIX700", pix_msg["text"])
-        self.assertIn("liberação automática", pix_msg["text"])
+        qr_msg, pix_msg = self.messages_to(10)[-2:]
+        self.assertTrue(qr_msg.get("photo"))
+        self.assertIn("Liberação automática", qr_msg["text"])
+        self.assertIn("R$ 29,90", qr_msg["text"])
+        self.assertNotIn("000201", qr_msg["text"])
+        self.assertIn("Pix Copia e Cola", pix_msg["text"])
+        self.assertIn("Expira em 30 minutos", pix_msg["text"])
+        shown_code = self.shown_pix_code(pix_msg)
+        self.assertIn("5903PIX", shown_code)
+        self.assertIn("6006BRASIL", shown_code)
+        self.assertIn("MPQR700", shown_code)
+        joined = "\n".join(m["text"] for m in self.messages_to(10)).upper()
+        self.assertNotIn("CLEIDE", joined)
+        self.assertNotIn("SAO PAULO", joined)
         self.assertIn(f"checkpix:{order['id']}", self.buttons(pix_msg))
         self.assertIn(f"cancel_user:{order['id']}", self.buttons(pix_msg))
+        copy_buttons = [
+            btn
+            for row in pix_msg["markup"]["inline_keyboard"]
+            for btn in row
+            if "copy_text" in btn
+        ]
+        self.assertEqual(len(copy_buttons), 1)
+        self.assertEqual(copy_buttons[0]["copy_text"]["text"], shown_code)
         self.assertIsNone(self.bot.db.get_entitlement(10))
         self.assertEqual(self.api.invites, [])
+
+    def shown_pix_code(self, message: dict) -> str:
+        match = re.search(r"<code>(.*?)</code>", message["text"])
+        self.assertIsNotNone(match)
+        return html.unescape(match.group(1))
+
+    def test_auto_pix_never_uses_unsanitized_mp_qr_image(self) -> None:
+        with patch("bot.qr_png", return_value=None):
+            self.send_text(10, "/start")
+            self.click(10, "pay:pix")
+        msgs = self.messages_to(10)
+        self.assertFalse(any(m.get("photo") for m in msgs))
+        code_msg = msgs[-1]
+        self.assertIn("Pix Copia e Cola", code_msg["text"])
+        self.assertIn("5903PIX", self.shown_pix_code(code_msg))
+
+    def test_auto_pix_hides_holder_name_and_city_from_code(self) -> None:
+        from pix import build_pix_payload
+
+        real_code = build_pix_payload(
+            key="80c825b7-c1ce-485c-a8c4-58898b5e0583",
+            name="Cleide Pereira",
+            city="Sao Paulo",
+            amount_cents=2990,
+            txid="PIX123",
+        )
+        original_create = self.mp.create_pix_payment
+
+        def create_with_real_code(**kwargs):
+            payment = original_create(**kwargs)
+            payment["point_of_interaction"]["transaction_data"]["qr_code"] = real_code
+            payment["point_of_interaction"]["transaction_data"]["qr_code_base64"] = ""
+            return payment
+
+        self.mp.create_pix_payment = create_with_real_code
+        self.send_text(10, "/start")
+        self.click(10, "pay:pix")
+        msgs = self.messages_to(10)
+        joined = "\n".join(m["text"] for m in msgs).upper()
+        self.assertNotIn("CLEIDE", joined)
+        self.assertNotIn("SAO PAULO", joined)
+        code_msg = msgs[-1]
+        shown_code = self.shown_pix_code(code_msg)
+        self.assertIn("5903PIX", shown_code)
+        self.assertIn("6006BRASIL", shown_code)
+        copy_button = code_msg["markup"]["inline_keyboard"][0][0]
+        self.assertEqual(copy_button["copy_text"]["text"], shown_code)
 
     def test_auto_pix_releases_only_when_mp_says_approved(self) -> None:
         order = self.create_order()

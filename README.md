@@ -108,7 +108,8 @@ Principais variáveis do `.env`:
 | `MERCADOPAGO_ACCESS_TOKEN` | Access Token de produção do Mercado Pago (obrigatório no `PIX_MODE=auto`) |
 | `PIX_POLL_SECONDS` | Intervalo de consulta do Pix automático (padrão `5`) |
 | `PIX_EXPIRATION_MINUTES` | Validade do QR Code Pix automático (padrão `30`) |
-| `PIX_KEY`, `PIX_NAME`, `PIX_CITY` | Dados do Pix manual (`PIX_MODE=manual`) |
+| `PIX_KEY` | Chave Pix do modo manual (prefira chave aleatória; CPF/telefone/e-mail ficam visíveis no código) |
+| `PIX_NAME`, `PIX_CITY` | Opcionais/ignorados: o bot não envia nome nem cidade do titular no BR Code (usa `PIX`/`BRASIL`) |
 | `DB_PATH` | Banco SQLite (padrão `data/bot.db`) |
 | `EXPIRY_CHECK_SECONDS` | Intervalo de verificação de acessos vencidos (padrão `300`) |
 
@@ -152,7 +153,9 @@ Comandos para qualquer usuário: `/start`, `/comprar`, `/status`, `/id`, `/pix` 
 
 ### Pix automático (Mercado Pago)
 
-- O bot cria o pagamento Pix via `POST /v1/payments`, envia `qr_code` (Copia e Cola) e o QR Code (base64 do Mercado Pago ou gerado localmente).
+- O bot cria o pagamento Pix via `POST /v1/payments`, remove nome/cidade do titular do BR Code (campos 59/60, trocados por `PIX`/`BRASIL`) e envia o QR Code em tamanho compacto (com margem branca) e o Pix Copia e Cola em uma mensagem separada, com botão **Copiar código Pix** (cópia direta para a área de transferência).
+- A verificação do pagamento é sempre pelo ID da cobrança no Mercado Pago, então a anonimização do nome/cidade no código não afeta a confirmação automática.
+- Observação: o app do banco do pagador ainda pode exibir o nome/CPF mascarado do titular da conta recebedora por exigência do próprio Pix. Para ocultar totalmente a identidade, use uma conta de empresa (CNPJ com nome fantasia), um gateway de pagamento ou Telegram Stars.
 - A cada `PIX_POLL_SECONDS` segundos o bot consulta os pedidos pendentes; em `approved` chama a mesma rotina de liberação (`fulfill_order`).
 - Pedido expirado é cancelado no Mercado Pago (`PUT /v1/payments/{id}` com `status: cancelled`) e marcado como expirado.
 - O botão “Já paguei (verificar agora)” força uma consulta imediata; “Cancelar pedido” cancela no Mercado Pago antes de encerrar o pedido.
@@ -160,7 +163,8 @@ Comandos para qualquer usuário: `/start`, `/comprar`, `/status`, `/id`, `/pix` 
 
 ### Pix manual
 
-- O bot gera o BR Code (EMV + CRC16) com valor e `txid` do pedido.
+- O bot gera o BR Code (EMV + CRC16) com valor e `txid` do pedido, usando nome/cidade genéricos (`PIX`/`BRASIL`) e sem exibir dados do titular.
+- O QR Code e o Pix Copia e Cola são enviados separados, com botão **Copiar código Pix**.
 - O administrador recebe o aviso “Cliente avisou que pagou o Pix” e precisa conferir o recebimento antes de clicar em **Confirmar pagamento** (ou usar `/confirm <pedido>`).
 
 ## Observações de segurança e operação

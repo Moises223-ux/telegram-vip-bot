@@ -39,7 +39,7 @@ class FakeAPI:
     def send_photo(self, chat_id, photo, caption, reply_markup=None):
         self._msg_id += 1
         self.messages.append(
-            {"chat_id": chat_id, "text": caption, "markup": reply_markup, "message_id": self._msg_id, "photo": True}
+            {"chat_id": chat_id, "text": caption, "markup": reply_markup, "message_id": self._msg_id, "photo": photo}
         )
         return {"message_id": self._msg_id}
 
@@ -267,10 +267,26 @@ class BotFlowTests(unittest.TestCase):
         orders = self.bot.db.list_pending_pix()
         self.assertEqual(len(orders), 1)
         order_id = orders[0]["id"]
-        pix_msg = self.messages_to(10)[-1]
+        qr_msg, pix_msg = self.messages_to(10)[-2:]
+        self.assertTrue(qr_msg.get("photo"))
+        self.assertIn(order_id, qr_msg["text"])
+        self.assertIn("R$ 29,90", qr_msg["text"])
+        self.assertNotIn("000201", qr_msg["text"])
+
         self.assertIn("000201", pix_msg["text"])
-        self.assertIn(order_id, pix_msg["text"])
+        self.assertIn("5903PIX", pix_msg["text"])
+        self.assertIn("6006BRASIL", pix_msg["text"])
+        self.assertNotIn("Loja Teste", pix_msg["text"])
+        self.assertNotIn("SAO PAULO", pix_msg["text"])
         self.assertIn(f"proof:{order_id}", self.buttons(pix_msg))
+        copy_buttons = [
+            btn
+            for row in pix_msg["markup"]["inline_keyboard"]
+            for btn in row
+            if "copy_text" in btn
+        ]
+        self.assertEqual(len(copy_buttons), 1)
+        self.assertIn("000201", copy_buttons[0]["copy_text"]["text"])
         # Ainda não pagou: nenhum acesso e nenhum convite.
         self.assertIsNone(self.bot.db.get_entitlement(10))
         self.assertEqual(self.api.invites, [])

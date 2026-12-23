@@ -21,7 +21,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from config import Config, load_config
 from db import Database
 from mercadopago import MercadoPagoClient, MercadoPagoError, extract_pix_data
-from pix import build_pix_payload
+from pix import GENERIC_CITY, GENERIC_NAME, anonymize_brcode, build_pix_payload
 from telegram_client import TelegramClient, TelegramError
 
 logging.basicConfig(
@@ -76,13 +76,28 @@ def truncate(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
-def qr_png(data: str) -> bytes | None:
+def qr_png(data: str, *, canvas_size: int = 640, target_size: int = 360) -> bytes | None:
+    """Gera um QR Code nítido com bastante margem branca (menor no Telegram)."""
     try:
         import qrcode  # type: ignore[import-not-found]
+        from PIL import Image  # type: ignore[import-not-found]
 
-        img = qrcode.make(data)
+        qr = qrcode.QRCode(
+            error_correction=qrcode.constants.ERROR_CORRECT_M,
+            box_size=1,
+            border=4,
+        )
+        qr.add_data(data)
+        qr.make(fit=True)
+        modules = qr.modules_count + qr.border * 2
+        qr.box_size = max(2, target_size // max(1, modules))
+        img = qr.make_image(fill_color="black", back_color="white").get_image().convert("RGB")
+        canvas = Image.new("RGB", (canvas_size, canvas_size), "white")
+        x = (canvas_size - img.width) // 2
+        y = (canvas_size - img.height) // 2
+        canvas.paste(img, (x, y))
         buf = io.BytesIO()
-        img.save(buf, format="PNG")
+        canvas.save(buf, format="PNG")
         return buf.getvalue()
     except Exception:  # biblioteca opcional / falha ao gerar
         return None
@@ -679,8 +694,8 @@ class VideoSalesBot:
         try:
             code = build_pix_payload(
                 key=self.cfg.pix_key,
-                name=self.cfg.pix_name,
-                city=self.cfg.pix_city,
+                name=GENERIC_NAME,
+                city=GENERIC_CITY,
                 amount_cents=self.cfg.price_brl_cents,
                 txid=order["id"],
             )
@@ -690,59 +705,68 @@ class VideoSalesBot:
             self.safe_send(user_id, "❌ Erro ao gerar o Pix. Avise o vendedor.")
             return
 
-        text = (
-            "💠 <b>Pix para liberar seu acesso VIP 🔥</b>\n\n"
-            f"Pedido: <code>{esc(order['id'])}</code>\n"
-            f"Valor: <b>{fmt_brl(self.cfg.price_brl_cents)}</b>\n\n"
-            "😈 Falta pouco para você ver tudo de perto!\n"
-            "1. Abra o app do seu banco e escolha <b>Pix Copia e Cola</b>.\n"
-            "2. Copie, cole o código abaixo e finalize o pagamento.\n"
-            "3. Volte aqui e toque em <b>“Já fiz o pagamento”</b>.\n\n"
-            f"<code>{esc(code)}</code>\n\n"
-            "⏳ Assim que o pagamento for confirmado, seu acesso é liberado na hora."
-        )
-        keyboard = {"inline_keyboard": [
-            [{"text": "🔥 Já paguei — liberar acesso", "callback_data": f"proof:{order['id']}"}],
-            [{"text": "❌ Cancelar pedido", "callback_data": f"cancel_user:{order['id']}"}],
-        ]}
-
-        sent_with_qr = False
-        png = qr_png(code)
-        if png:
-            try:
-                if len(text) <= 1024:
-                    self.api.send_photo(user_id, png, text, reply_markup=keyboard)
-                    sent_with_qr = True
-                else:
-                    self.api.send_photo(user_id, png, f"💠 <b>Pix</b> — {fmt_brl(self.cfg.price_brl_cents)}")
-                    sent_with_qr = True
-            except TelegramError as exc:
-                log.warning("Falha ao enviar QR Pix: %s", exc)
-        if not sent_with_qr:
-            self.safe_send(user_id, text, keyboard)
-        elif len(text) > 1024:
-            self.safe_send(user_id, text, keyboard)
+        self._send_pix_payment(user_id, order["id"], code, auto=False)
 
     # ------------------------- compra: Pix automático (Mercado Pago) -------------------------
 
-    def _send_pix_message(
-        self, user_id: int, text: str, png: bytes | None, keyboard: dict[str, Any]
+    def _pix_code_keyboard(
+        self, code: str, order_id: str, *, auto: bool
+    ) -> dict[str, Any]:
+        check_button = (
+            {"text": "🔄 Já paguei (verificar agora)", "callback_data": f"checkpix:{order_id}"}
+            if auto
+            else {"text": "🔥 Já paguei — liberar acesso", "callback_data": f"proof:{order_id}"}
+        )
+        return {"inline_keyboard": [
+            [{"text": "📋 Copiar código Pix", "copy_text": {"text": code}}],
+            [check_button],
+            [{"text": "❌ Cancelar pedido", "callback_data": f"cancel_user:{order_id}"}],
+        ]}
+
+    def _send_pix_payment(
+        self,
+        user_id: int,
+        order_id: str,
+        code: str,
+        *,
+        auto: bool,
     ) -> None:
-        sent_with_qr = False
+        # Remove nome/cidade do titular que vêm embutidos no BR Code (campos 59/60).
+        try:
+            code = anonymize_brcode(code)
+        except ValueError:
+            log.error("BR Code Pix inválido no pedido %s; não enviado por segurança", order_id)
+            self.safe_send(
+                user_id,
+                "❌ Não consegui gerar o Pix agora. Tente novamente em instantes.",
+            )
+            return
+        png = qr_png(code)
+        amount = fmt_brl(self.cfg.price_brl_cents)
+        caption = (
+            f"💠 <b>Pix</b> — <b>{amount}</b>\n"
+            f"Pedido: <code>{esc(order_id)}</code>"
+        )
+        if auto:
+            caption += "\n⚡ <i>Liberação automática</i>"
+        caption += "\n\nEscaneie o QR Code para pagar."
         if png:
             try:
-                if len(text) <= 1024:
-                    self.api.send_photo(user_id, png, text, reply_markup=keyboard)
-                    sent_with_qr = True
-                else:
-                    self.api.send_photo(user_id, png, f"💠 <b>Pix</b> — {fmt_brl(self.cfg.price_brl_cents)}")
-                    sent_with_qr = True
+                self.api.send_photo(user_id, png, caption)
             except TelegramError as exc:
                 log.warning("Falha ao enviar QR Pix: %s", exc)
-        if not sent_with_qr:
-            self.safe_send(user_id, text, keyboard)
-        elif len(text) > 1024:
-            self.safe_send(user_id, text, keyboard)
+                self.safe_send(user_id, caption)
+        else:
+            self.safe_send(user_id, caption)
+
+        code_text = f"📋 <b>Pix Copia e Cola</b>\n\n<code>{esc(code)}</code>"
+        if auto:
+            code_text += f"\n\n⏳ Expira em {self.cfg.pix_expiration_minutes} minutos."
+        self.safe_send(
+            user_id,
+            code_text,
+            self._pix_code_keyboard(code, order_id, auto=auto),
+        )
 
     def start_auto_pix_purchase(self, user_id: int, user: dict[str, Any]) -> None:
         if self.mp is None:
@@ -783,7 +807,7 @@ class VideoSalesBot:
             return
 
         payment_id = str(payment.get("id") or "")
-        code, base64_qr, _ticket_url = extract_pix_data(payment)
+        code, _base64_qr, _ticket_url = extract_pix_data(payment)
         if not payment_id or not code:
             log.error("Resposta inesperada do Mercado Pago: %s", payment)
             self.db.cancel_order(order["id"])
@@ -801,33 +825,7 @@ class VideoSalesBot:
             except ValueError:
                 pass
         self.db.update_order_provider(order["id"], provider_payment_id=payment_id, expires_at=expires_at)
-
-        text = (
-            "💠 <b>Pix para liberar seu acesso VIP 🔥</b> — <i>liberação automática</i>\n\n"
-            f"Pedido: <code>{esc(order['id'])}</code>\n"
-            f"Valor: <b>{fmt_brl(self.cfg.price_brl_cents)}</b>\n\n"
-            "😈 Falta pouco para você entrar no canal e ver tudo de perto!\n"
-            "Escaneie o QR Code ou use o Pix Copia e Cola abaixo:\n"
-            f"<code>{esc(code)}</code>\n\n"
-            f"⏳ O código expira em {self.cfg.pix_expiration_minutes} minutos.\n"
-            "✅ Assim que o banco confirmar, seu acesso é liberado "
-            "<b>automaticamente</b> aqui no chat."
-        )
-        keyboard = {"inline_keyboard": [
-            [{"text": "🔄 Já paguei (verificar agora)", "callback_data": f"checkpix:{order['id']}"}],
-            [{"text": "❌ Cancelar pedido", "callback_data": f"cancel_user:{order['id']}"}],
-        ]}
-        png: bytes | None = None
-        if base64_qr:
-            try:
-                import base64
-
-                png = base64.b64decode(base64_qr)
-            except Exception:
-                png = None
-        if png is None:
-            png = qr_png(code)
-        self._send_pix_message(user_id, text, png, keyboard)
+        self._send_pix_payment(user_id, order["id"], code, auto=True)
 
     # ------------------------- pagamento confirmado -------------------------
 

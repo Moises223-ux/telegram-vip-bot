@@ -50,8 +50,9 @@ class Config:
     invite_ttl_hours: int = 24
     payment_methods: tuple[str, ...] = ("stars", "pix")
     pix_key: str = ""
-    pix_name: str = "VENDEDOR"
-    pix_city: str = "SAO PAULO"
+    # Nome/cidade do titular não são enviados no BR Code; o bot usa PIX/BRASIL.
+    pix_name: str = "PIX"
+    pix_city: str = "BRASIL"
     pix_mode: str = "manual"  # "manual" (Pix copia-e-cola + admin confirma) ou "auto" (Mercado Pago)
     mercadopago_access_token: str = ""
     pix_poll_seconds: int = 5
@@ -168,8 +169,8 @@ def load_config(env_path: Path | None = None) -> Config:
         invite_ttl_hours=env_int("INVITE_TTL_HOURS", 24),
         payment_methods=methods,
         pix_key=env("PIX_KEY"),
-        pix_name=env("PIX_NAME", "VENDEDOR"),
-        pix_city=env("PIX_CITY", "SAO PAULO"),
+        pix_name=env("PIX_NAME", "PIX"),
+        pix_city=env("PIX_CITY", "BRASIL"),
         pix_mode=pix_mode,
         mercadopago_access_token=mercadopago_token,
         pix_poll_seconds=env_int("PIX_POLL_SECONDS", 5),
