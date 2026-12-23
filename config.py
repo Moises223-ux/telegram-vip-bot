@@ -53,8 +53,11 @@ class Config:
     # Nome/cidade do titular não são enviados no BR Code; o bot usa PIX/BRASIL.
     pix_name: str = "PIX"
     pix_city: str = "BRASIL"
-    pix_mode: str = "manual"  # "manual" (Pix copia-e-cola + admin confirma) ou "auto" (Mercado Pago)
+    pix_mode: str = "manual"  # "manual" (Pix copia-e-cola + admin confirma) ou "auto" (gateway)
+    pix_provider: str = ""  # "", "pushinpay" ou "mercadopago"; vazio detecta automaticamente
     mercadopago_access_token: str = ""
+    pushinpay_token: str = ""
+    pushinpay_base_url: str = "https://api.pushinpay.com.br"
     pix_poll_seconds: int = 5
     pix_expiration_minutes: int = 30
     db_path: str = field(default_factory=lambda: str(BASE_DIR / "data" / "bot.db"))
@@ -63,12 +66,27 @@ class Config:
     support_contact: str = ""
 
     @property
+    def auto_pix_provider(self) -> str:
+        """Gateway usado no Pix automático: 'pushinpay', 'mercadopago' ou ''."""
+        if "pix" not in self.payment_methods or self.pix_mode != "auto":
+            return ""
+        explicit = (self.pix_provider or "").strip().lower()
+        if explicit == "pushinpay":
+            return "pushinpay" if self.pushinpay_token.strip() else ""
+        if explicit == "mercadopago":
+            return "mercadopago" if self.mercadopago_access_token.strip() else ""
+        if explicit:
+            return ""
+        # Sem PIX_PROVIDER: PushinPay tem prioridade (não expõe os dados do titular).
+        if self.pushinpay_token.strip():
+            return "pushinpay"
+        if self.mercadopago_access_token.strip():
+            return "mercadopago"
+        return ""
+
+    @property
     def pix_auto(self) -> bool:
-        return (
-            "pix" in self.payment_methods
-            and self.pix_mode == "auto"
-            and bool(self.mercadopago_access_token.strip())
-        )
+        return bool(self.auto_pix_provider)
 
     @property
     def pix_manual(self) -> bool:
@@ -102,8 +120,20 @@ class Config:
             problems.append("INVITE_TTL_HOURS deve ser maior que zero")
         if self.pix_mode not in ("auto", "manual"):
             problems.append("PIX_MODE deve ser 'auto' ou 'manual'")
-        if "pix" in self.payment_methods and self.pix_mode == "auto" and not self.mercadopago_access_token.strip():
-            problems.append("PIX_MODE=auto exige MERCADOPAGO_ACCESS_TOKEN")
+        provider_explicit = (self.pix_provider or "").strip().lower()
+        if provider_explicit not in ("", "pushinpay", "mercadopago"):
+            problems.append("PIX_PROVIDER deve ser 'pushinpay', 'mercadopago' ou vazio")
+        if "pix" in self.payment_methods and self.pix_mode == "auto":
+            if provider_explicit == "pushinpay" and not self.pushinpay_token.strip():
+                problems.append("PIX_PROVIDER=pushinpay exige PUSHINPAY_TOKEN")
+            elif provider_explicit == "mercadopago" and not self.mercadopago_access_token.strip():
+                problems.append("PIX_PROVIDER=mercadopago exige MERCADOPAGO_ACCESS_TOKEN")
+            elif not provider_explicit and not (
+                self.pushinpay_token.strip() or self.mercadopago_access_token.strip()
+            ):
+                problems.append(
+                    "PIX_MODE=auto exige PUSHINPAY_TOKEN (recomendado) ou MERCADOPAGO_ACCESS_TOKEN"
+                )
         if self.pix_poll_seconds < 1:
             problems.append("PIX_POLL_SECONDS deve ser pelo menos 1")
         if self.pix_expiration_minutes < 5:
@@ -139,10 +169,11 @@ def load_config(env_path: Path | None = None) -> Config:
     methods = tuple(m.strip() for m in methods_raw.split(",") if m.strip())
 
     mercadopago_token = env("MERCADOPAGO_ACCESS_TOKEN")
+    pushinpay_token = env("PUSHINPAY_TOKEN")
     pix_mode = env("PIX_MODE").lower()
     if not pix_mode:
-        # Com token do Mercado Pago, o Pix automático é ativado por padrão.
-        pix_mode = "auto" if mercadopago_token else "manual"
+        # Com token de gateway, o Pix automático é ativado por padrão.
+        pix_mode = "auto" if (pushinpay_token or mercadopago_token) else "manual"
 
     channel_raw = env("CHANNEL_ID", "")
     channel_id = 0
@@ -172,7 +203,11 @@ def load_config(env_path: Path | None = None) -> Config:
         pix_name=env("PIX_NAME", "PIX"),
         pix_city=env("PIX_CITY", "BRASIL"),
         pix_mode=pix_mode,
+        pix_provider=env("PIX_PROVIDER").lower(),
         mercadopago_access_token=mercadopago_token,
+        pushinpay_token=pushinpay_token,
+        pushinpay_base_url=env("PUSHINPAY_BASE_URL", "https://api.pushinpay.com.br").rstrip("/")
+        or "https://api.pushinpay.com.br",
         pix_poll_seconds=env_int("PIX_POLL_SECONDS", 5),
         pix_expiration_minutes=env_int("PIX_EXPIRATION_MINUTES", 30),
         db_path=db_path,

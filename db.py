@@ -51,7 +51,9 @@ class Database:
                     proof_at INTEGER,
                     provider TEXT NOT NULL DEFAULT 'manual',
                     provider_payment_id TEXT,
-                    expires_at INTEGER
+                    expires_at INTEGER,
+                    age_confirmed INTEGER NOT NULL DEFAULT 0,
+                    provider_checked_at INTEGER
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_orders_user ON orders(user_id);
@@ -77,6 +79,8 @@ class Database:
                 "provider": "TEXT NOT NULL DEFAULT 'manual'",
                 "provider_payment_id": "TEXT",
                 "expires_at": "INTEGER",
+                "age_confirmed": "INTEGER NOT NULL DEFAULT 0",
+                "provider_checked_at": "INTEGER",
             }
             for column, ddl in migrations.items():
                 if column not in columns:
@@ -115,6 +119,7 @@ class Database:
         days: int,
         provider: str = "manual",
         expires_at: int | None = None,
+        age_confirmed: bool = False,
     ) -> dict[str, Any]:
         prefix = "STARS" if method == "stars" else "PIX"
         with closing(self._connect()) as conn:
@@ -124,8 +129,9 @@ class Database:
                     conn.execute(
                         """
                         INSERT INTO orders (id, user_id, username, full_name, method, amount,
-                                            currency, days, status, created_at, provider, expires_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+                                            currency, days, status, created_at, provider, expires_at,
+                                            age_confirmed)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
                         """,
                         (
                             order_id,
@@ -139,6 +145,7 @@ class Database:
                             int(time.time()),
                             provider,
                             expires_at,
+                            1 if age_confirmed else 0,
                         ),
                     )
                     conn.commit()
@@ -189,16 +196,18 @@ class Database:
         *,
         provider_payment_id: str | None = None,
         expires_at: int | None = None,
+        provider_checked_at: int | None = None,
     ) -> None:
         with closing(self._connect()) as conn:
             conn.execute(
                 """
                 UPDATE orders
                 SET provider_payment_id = COALESCE(?, provider_payment_id),
-                    expires_at = COALESCE(?, expires_at)
+                    expires_at = COALESCE(?, expires_at),
+                    provider_checked_at = COALESCE(?, provider_checked_at)
                 WHERE id = ?
                 """,
-                (provider_payment_id, expires_at, order_id),
+                (provider_payment_id, expires_at, provider_checked_at, order_id),
             )
             conn.commit()
 
@@ -207,11 +216,31 @@ class Database:
             rows = conn.execute(
                 """
                 SELECT * FROM orders
-                WHERE method = 'pix' AND provider = 'mercadopago' AND status = 'pending'
+                WHERE method = 'pix' AND provider IN ('mercadopago', 'pushinpay')
+                  AND status = 'pending'
                 ORDER BY created_at
                 """
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def try_claim_provider_check(
+        self, order_id: str, *, now: int | None = None, min_interval: int = 60
+    ) -> bool:
+        """Reserva uma consulta de status do gateway, respeitando o intervalo mínimo."""
+        now = int(time.time()) if now is None else int(now)
+        cutoff = now - int(min_interval)
+        with closing(self._connect()) as conn:
+            cur = conn.execute(
+                """
+                UPDATE orders
+                SET provider_checked_at = ?
+                WHERE id = ? AND status = 'pending'
+                  AND (provider_checked_at IS NULL OR provider_checked_at <= ?)
+                """,
+                (now, order_id, cutoff),
+            )
+            conn.commit()
+            return cur.rowcount == 1
 
     def expire_order(self, order_id: str) -> bool:
         with closing(self._connect()) as conn:

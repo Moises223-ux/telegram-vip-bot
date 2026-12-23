@@ -20,6 +20,7 @@ LOG_PATH = BASE_DIR / "bot.log"
 VENV_PYTHON = BASE_DIR / ".venv" / "bin" / "python"
 TG_API = "https://api.telegram.org"
 MP_API = "https://api.mercadopago.com"
+PP_API = "https://api.pushinpay.com.br"
 
 ENV_ORDER = [
     "BOT_TOKEN",
@@ -35,6 +36,9 @@ ENV_ORDER = [
     "INVITE_TTL_HOURS",
     "SUPPORT_CONTACT",
     "PIX_MODE",
+    "PIX_PROVIDER",
+    "PUSHINPAY_TOKEN",
+    "PUSHINPAY_BASE_URL",
     "MERCADOPAGO_ACCESS_TOKEN",
     "PIX_POLL_SECONDS",
     "PIX_EXPIRATION_MINUTES",
@@ -253,6 +257,27 @@ def validate_mp_token(token: str) -> tuple[dict | None, str | None]:
         return data, None
     message = data.get("message") or data.get("error") or f"HTTP {resp.status_code}"
     return None, f"HTTP {resp.status_code}: {message}"
+
+
+def validate_pushinpay_token(token: str, base_url: str = PP_API) -> tuple[dict | None, str | None]:
+    try:
+        resp = requests.get(
+            f"{base_url.rstrip('/')}/api/balance",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            timeout=20,
+        )
+    except requests.RequestException as exc:
+        return None, f"falha de rede: {exc}"
+    try:
+        data = resp.json()
+    except ValueError:
+        data = {}
+    if resp.status_code == 200:
+        return data if isinstance(data, dict) else {"ok": True}, None
+    message = ""
+    if isinstance(data, dict):
+        message = data.get("message") or data.get("error") or data.get("detail") or ""
+    return None, f"HTTP {resp.status_code}: {message or 'token recusado'}"
 
 
 def validate_channel(token: str, bot_id: int, raw: str) -> tuple[int, dict] | None:
@@ -500,13 +525,24 @@ def main() -> int:
 
     # 4) Pagamento
     print("\n[4/5] Forma de pagamento")
-    default_choice = "3" if existing.get("PAYMENT_METHODS", "stars").strip() == "stars" else ("2" if existing.get("PIX_MODE") == "manual" and not existing.get("MERCADOPAGO_ACCESS_TOKEN") else "1")
-    print("  1) Pix automático via Mercado Pago + Telegram Stars (recomendado)")
-    print("  2) Pix manual (você confirma cada Pix no bot) + Telegram Stars")
-    print("  3) Somente Telegram Stars (100% automático, sem cadastro extra)")
+    existing_methods = existing.get("PAYMENT_METHODS", "stars").strip()
+    if existing_methods == "stars":
+        default_choice = "4"
+    elif existing.get("PIX_MODE") == "manual":
+        default_choice = "3"
+    elif existing.get("PUSHINPAY_TOKEN"):
+        default_choice = "1"
+    elif existing.get("MERCADOPAGO_ACCESS_TOKEN"):
+        default_choice = "2"
+    else:
+        default_choice = "1"
+    print("  1) Pix automático via PushinPay + Telegram Stars (recomendado)")
+    print("  2) Pix automático via Mercado Pago + Telegram Stars")
+    print("  3) Pix manual (você confirma cada Pix no bot) + Telegram Stars")
+    print("  4) Somente Telegram Stars (100% automático, sem cadastro extra)")
     payment_choice = ask("Escolha uma opção", default_choice)
-    while payment_choice not in ("1", "2", "3"):
-        payment_choice = ask("Escolha 1, 2 ou 3", default_choice)
+    while payment_choice not in ("1", "2", "3", "4"):
+        payment_choice = ask("Escolha 1, 2, 3 ou 4", default_choice)
 
     env_updates: dict[str, str] = {
         "BOT_TOKEN": token,
@@ -527,17 +563,42 @@ def main() -> int:
         "PIX_NAME": "PIX",
         "PIX_CITY": "BRASIL",
         "PIX_KEY": existing.get("PIX_KEY", ""),
+        "PIX_PROVIDER": existing.get("PIX_PROVIDER", ""),
+        "PUSHINPAY_TOKEN": existing.get("PUSHINPAY_TOKEN", ""),
+        "PUSHINPAY_BASE_URL": existing.get("PUSHINPAY_BASE_URL", PP_API),
         "MERCADOPAGO_ACCESS_TOKEN": existing.get("MERCADOPAGO_ACCESS_TOKEN", ""),
     }
 
     if payment_choice == "1":
         if price_stars <= 0:
             print("  ⚠️  Stars está com preço 0; o bot ficará somente com Pix.")
+        print("\n  PushinPay -> app.pushinpay.com.br -> API/Token da conta:")
+        while True:
+            pp_token = ask_secret("PUSHINPAY_TOKEN", existing.get("PUSHINPAY_TOKEN", ""))
+            if pp_token.lower() in ("pular", "manual"):
+                payment_choice = "3"
+                break
+            data, error = validate_pushinpay_token(pp_token, env_updates["PUSHINPAY_BASE_URL"])
+            if data is not None:
+                print("  ✓ PushinPay conectado.")
+                env_updates["PUSHINPAY_TOKEN"] = pp_token
+                env_updates["PIX_PROVIDER"] = "pushinpay"
+                env_updates["PIX_MODE"] = "auto"
+                env_updates["MERCADOPAGO_ACCESS_TOKEN"] = ""
+                break
+            print(f"  ❌ Token da PushinPay recusado: {error}")
+            if not ask_yes_no("Tentar outro token? (n = usar Mercado Pago)", True):
+                payment_choice = "2"
+                break
+
+    if payment_choice == "2":
+        if price_stars <= 0:
+            print("  ⚠️  Stars está com preço 0; o bot ficará somente com Pix.")
         print("\n  Mercado Pago -> Developers -> Credenciais -> Access Token de produção:")
         while True:
             mp_token = ask_secret("MERCADOPAGO_ACCESS_TOKEN", existing.get("MERCADOPAGO_ACCESS_TOKEN", ""))
             if mp_token.lower() in ("pular", "manual"):
-                payment_choice = "2"
+                payment_choice = "3"
                 break
             data, error = validate_mp_token(mp_token)
             if data is not None:
@@ -548,15 +609,19 @@ def main() -> int:
                     if not ask_yes_no("Continuar mesmo assim?", False):
                         continue
                 env_updates["MERCADOPAGO_ACCESS_TOKEN"] = mp_token
+                env_updates["PUSHINPAY_TOKEN"] = ""
+                env_updates["PIX_PROVIDER"] = "mercadopago"
                 env_updates["PIX_MODE"] = "auto"
                 break
             print(f"  ❌ Token do Mercado Pago recusado: {error}")
             if not ask_yes_no("Tentar outro token? (n = usar Pix manual)", True):
-                payment_choice = "2"
+                payment_choice = "3"
                 break
 
-    if payment_choice == "2":
+    if payment_choice == "3":
         env_updates["PIX_MODE"] = "manual"
+        env_updates["PIX_PROVIDER"] = ""
+        env_updates["PUSHINPAY_TOKEN"] = ""
         env_updates["MERCADOPAGO_ACCESS_TOKEN"] = ""
         env_updates["PIX_KEY"] = ask("Chave Pix (aleatória, e-mail, CPF/CNPJ ou telefone)", env_updates["PIX_KEY"], required=True)
         env_updates["PIX_NAME"] = "PIX"
@@ -565,7 +630,7 @@ def main() -> int:
             env_updates["PAYMENT_METHODS"] = "stars,pix"
         else:
             env_updates["PAYMENT_METHODS"] = "pix"
-    elif payment_choice == "1":
+    elif payment_choice in ("1", "2"):
         if price_stars > 0:
             env_updates["PAYMENT_METHODS"] = "stars,pix"
         else:
@@ -576,6 +641,8 @@ def main() -> int:
             return 1
         env_updates["PAYMENT_METHODS"] = "stars"
         env_updates["MERCADOPAGO_ACCESS_TOKEN"] = ""
+        env_updates["PUSHINPAY_TOKEN"] = ""
+        env_updates["PIX_PROVIDER"] = ""
         env_updates["PIX_MODE"] = "manual"
 
     # 5) Salvar e iniciar
@@ -601,11 +668,15 @@ def main() -> int:
     print(
         "  Pagamento: "
         + ("Telegram Stars" if price_stars > 0 else "")
-        + (" + " if price_stars > 0 and payment_choice in ("1", "2") else "")
+        + (" + " if price_stars > 0 and payment_choice in ("1", "2", "3") else "")
         + (
-            "Pix automático (Mercado Pago)"
+            "Pix automático (PushinPay)"
             if payment_choice == "1"
-            else ("Pix manual" if payment_choice == "2" else "")
+            else (
+                "Pix automático (Mercado Pago)"
+                if payment_choice == "2"
+                else ("Pix manual" if payment_choice == "3" else "")
+            )
         )
     )
     print(f"  Duração do acesso: {'vitalício' if subscription_days == 0 else str(subscription_days) + ' dias'}")

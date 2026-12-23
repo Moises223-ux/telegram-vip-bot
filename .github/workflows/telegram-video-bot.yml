@@ -36,6 +36,7 @@ jobs:
       - name: Gravar .env a partir do secret do GitHub
         env:
           BOT_ENV_B64: ${{ secrets.BOT_ENV_B64 }}
+          BOT_PUSHINPAY_TOKEN: ${{ secrets.PUSHINPAY_TOKEN }}
         run: |
           set -euo pipefail
           if [ -z "${BOT_ENV_B64:-}" ]; then
@@ -43,6 +44,13 @@ jobs:
             exit 1
           fi
           printf '%s' "$BOT_ENV_B64" | base64 -d > .env
+          if [ -n "${BOT_PUSHINPAY_TOKEN:-}" ]; then
+            tmp_env="$(mktemp)"
+            chmod 600 "$tmp_env"
+            grep -v '^PUSHINPAY_TOKEN=' .env > "$tmp_env" || true
+            printf '\nPUSHINPAY_TOKEN=%s\n' "$BOT_PUSHINPAY_TOKEN" >> "$tmp_env"
+            mv "$tmp_env" .env
+          fi
           chmod 600 .env
 
       - name: Rodar bot com estado persistente

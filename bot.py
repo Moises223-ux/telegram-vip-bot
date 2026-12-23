@@ -3,7 +3,7 @@
 
 Pagamentos suportados:
 - Telegram Stars (automático, sem gateway externo)
-- Pix automático via Mercado Pago (verificação por polling, sem webhook)
+- Pix automático via PushinPay ou Mercado Pago (verificação por polling, sem webhook)
 - Pix copia-e-cola manual (confirmação pelo administrador)
 """
 from __future__ import annotations
@@ -22,6 +22,13 @@ from config import Config, load_config
 from db import Database
 from mercadopago import MercadoPagoClient, MercadoPagoError, extract_pix_data
 from pix import GENERIC_CITY, GENERIC_NAME, anonymize_brcode, build_pix_payload
+from pushinpay import (
+    PUSHINPAY_STATUS_CHECK_INTERVAL,
+    PushinPayClient,
+    PushinPayError,
+    extract_expiration_timestamp,
+    extract_pix_code,
+)
 from telegram_client import TelegramClient, TelegramError
 
 logging.basicConfig(
@@ -113,11 +120,25 @@ class VideoSalesBot:
         self.db = Database(cfg.db_path)
         self.api = TelegramClient(cfg.bot_token, cfg.api_base)
         self.mp: MercadoPagoClient | None = (
-            MercadoPagoClient(cfg.mercadopago_access_token) if cfg.pix_auto else None
+            MercadoPagoClient(cfg.mercadopago_access_token)
+            if cfg.auto_pix_provider == "mercadopago"
+            else None
+        )
+        self.pp: PushinPayClient | None = (
+            PushinPayClient(cfg.pushinpay_token, base_url=cfg.pushinpay_base_url)
+            if cfg.auto_pix_provider == "pushinpay"
+            else None
         )
         self.bot_username = ""
         self.bot_id = 0
         self._stop = threading.Event()
+
+    def auto_pix_provider_label(self) -> str:
+        if self.cfg.auto_pix_provider == "pushinpay":
+            return "PushinPay"
+        if self.cfg.auto_pix_provider == "mercadopago":
+            return "Mercado Pago"
+        return ""
 
     # ------------------------- ciclo principal -------------------------
 
@@ -133,7 +154,8 @@ class VideoSalesBot:
         if self.cfg.pix_auto:
             threading.Thread(target=self._pix_loop, name="pix-poller", daemon=True).start()
             log.info(
-                "Pix automático ativo (Mercado Pago), verificação a cada %ss",
+                "Pix automático ativo (%s), verificação a cada %ss",
+                self.auto_pix_provider_label(),
                 max(1, self.cfg.pix_poll_seconds),
             )
 
@@ -305,6 +327,11 @@ class VideoSalesBot:
         ]
         if self.cfg.pix_auto:
             lines.append("⚡ Pix com <b>liberação automática</b> assim que o banco confirmar.")
+            if self.cfg.auto_pix_provider == "pushinpay":
+                lines.append(
+                    "💳 Pagamento processado pela <b>PushinPay</b>, que atua exclusivamente "
+                    "como processadora de pagamentos."
+                )
         lines += [
             "",
             "🔒 O link do canal privado com os vídeos é liberado "
@@ -349,13 +376,7 @@ class VideoSalesBot:
             self.cmd_status(chat_id, user_id)
             return True
         if text == BTN_PIX:
-            if user_id not in self.cfg.admin_ids and self.db.has_recent_pending(user_id, "pix", 60):
-                self.safe_send(
-                    chat_id,
-                    "O código Pix que enviei acima ainda está válido. Use-o para pagar. 👆",
-                )
-                return True
-            self.start_pix_purchase(user_id, user)
+            self.request_pix_purchase(user_id, user)
             return True
         if text == BTN_STARS:
             if not self.cfg.stars_enabled:
@@ -445,7 +466,7 @@ class VideoSalesBot:
                 self.cmd_status(chat_id, user_id)
                 return
             if plain in ("pix", "pagar com pix"):
-                self.start_pix_purchase(user_id, user)
+                self.request_pix_purchase(user_id, user)
                 return
             if plain in ("id", "meu id"):
                 self.safe_send(chat_id, f"Seu ID: <code>{user_id}</code>\nChat ID: <code>{chat_id}</code>")
@@ -458,7 +479,7 @@ class VideoSalesBot:
         elif command == "/id":
             self.safe_send(chat_id, f"Seu ID: <code>{user_id}</code>\nChat ID: <code>{chat_id}</code>")
         elif command == "/pix":
-            self.start_pix_purchase(user_id, user)
+            self.request_pix_purchase(user_id, user)
         elif command == "/admin":
             self.cmd_admin(chat_id, user_id)
         elif command in (
@@ -510,7 +531,7 @@ class VideoSalesBot:
         if self.cfg.stars_enabled:
             methods.append(f"Telegram Stars ({self.cfg.price_stars} ⭐)")
         if self.cfg.pix_enabled:
-            mode = "Pix automático (Mercado Pago)" if self.cfg.pix_auto else "Pix manual (confirmação do admin)"
+            mode = f"Pix automático ({self.auto_pix_provider_label()})" if self.cfg.pix_auto else "Pix manual (confirmação do admin)"
             methods.append(f"{mode} — {fmt_brl(self.cfg.price_brl_cents)}")
         stars_lines = (
             f"⭐ Total em Stars: <b>{stats['stars_total']}</b>\n"
@@ -674,12 +695,45 @@ class VideoSalesBot:
 
     # ------------------------- compra: Pix -------------------------
 
-    def start_pix_purchase(self, user_id: int, user: dict[str, Any]) -> None:
+    def _pix_age_gate_required(self) -> bool:
+        return self.cfg.auto_pix_provider == "pushinpay"
+
+    def _send_pix_age_gate(self, user_id: int) -> None:
+        text = (
+            "⚠️ <b>Conteúdo adulto — somente maiores de 18 anos</b>\n\n"
+            "Para gerar o Pix, confirme que você tem <b>18 anos ou mais</b>.\n\n"
+            "💳 O pagamento é processado pela <b>PushinPay</b>, que atua exclusivamente "
+            "como processadora de pagamentos."
+        )
+        keyboard = {"inline_keyboard": [
+            [{"text": "✅ Confirmo que tenho 18 anos ou mais", "callback_data": "age_ok:pix"}],
+            [{"text": "❌ Cancelar", "callback_data": "age_cancel"}],
+        ]}
+        self.safe_send(user_id, text, keyboard)
+
+    def request_pix_purchase(self, user_id: int, user: dict[str, Any]) -> None:
+        if not self.cfg.pix_enabled:
+            self.safe_send(user_id, "Pagamento via Pix indisponível no momento.")
+            return
+        if user_id not in self.cfg.admin_ids and self.db.has_recent_pending(user_id, "pix", 60):
+            self.safe_send(
+                user_id,
+                "O código Pix que enviei acima ainda está válido. Use-o para pagar. 👆",
+            )
+            return
+        if self._pix_age_gate_required():
+            self._send_pix_age_gate(user_id)
+            return
+        self.start_pix_purchase(user_id, user)
+
+    def start_pix_purchase(
+        self, user_id: int, user: dict[str, Any], *, age_confirmed: bool = False
+    ) -> None:
         if not self.cfg.pix_enabled:
             self.safe_send(user_id, "Pagamento via Pix indisponível no momento.")
             return
         if self.cfg.pix_auto:
-            self.start_auto_pix_purchase(user_id, user)
+            self.start_auto_pix_purchase(user_id, user, age_confirmed=age_confirmed)
             return
         order = self.db.create_order(
             user_id=user_id,
@@ -707,7 +761,7 @@ class VideoSalesBot:
 
         self._send_pix_payment(user_id, order["id"], code, auto=False)
 
-    # ------------------------- compra: Pix automático (Mercado Pago) -------------------------
+    # ------------------------- compra: Pix automático (PushinPay / Mercado Pago) -------------------------
 
     def _pix_code_keyboard(
         self, code: str, order_id: str, *, auto: bool
@@ -741,6 +795,13 @@ class VideoSalesBot:
                 "❌ Não consegui gerar o Pix agora. Tente novamente em instantes.",
             )
             return
+        order = self.db.get_order(order_id)
+        pushinpay_notice = ""
+        if order is not None and order.get("provider") == "pushinpay":
+            pushinpay_notice = (
+                "\n\n💳 Pagamento processado pela <b>PushinPay</b>, que atua exclusivamente "
+                "como processadora de pagamentos."
+            )
         png = qr_png(code)
         amount = fmt_brl(self.cfg.price_brl_cents)
         caption = (
@@ -749,7 +810,7 @@ class VideoSalesBot:
         )
         if auto:
             caption += "\n⚡ <i>Liberação automática</i>"
-        caption += "\n\nEscaneie o QR Code para pagar."
+        caption += "\n\nEscaneie o QR Code para pagar." + pushinpay_notice
         if png:
             try:
                 self.api.send_photo(user_id, png, caption)
@@ -762,16 +823,32 @@ class VideoSalesBot:
         code_text = f"📋 <b>Pix Copia e Cola</b>\n\n<code>{esc(code)}</code>"
         if auto:
             code_text += f"\n\n⏳ Expira em {self.cfg.pix_expiration_minutes} minutos."
+        code_text += pushinpay_notice
         self.safe_send(
             user_id,
             code_text,
             self._pix_code_keyboard(code, order_id, auto=auto),
         )
 
-    def start_auto_pix_purchase(self, user_id: int, user: dict[str, Any]) -> None:
-        if self.mp is None:
+    def start_auto_pix_purchase(
+        self, user_id: int, user: dict[str, Any], *, age_confirmed: bool = False
+    ) -> None:
+        provider = self.cfg.auto_pix_provider
+        if provider == "pushinpay":
+            if self.pp is None:
+                self.safe_send(user_id, "Pagamento via Pix automático indisponível no momento.")
+                return
+            if not age_confirmed:
+                self._send_pix_age_gate(user_id)
+                return
+        elif provider == "mercadopago":
+            if self.mp is None:
+                self.safe_send(user_id, "Pagamento via Pix automático indisponível no momento.")
+                return
+        else:
             self.safe_send(user_id, "Pagamento via Pix automático indisponível no momento.")
             return
+
         now = int(time.time())
         expires_at = now + self.cfg.pix_expiration_minutes * 60
         order = self.db.create_order(
@@ -782,15 +859,62 @@ class VideoSalesBot:
             amount=self.cfg.price_brl_cents,
             currency="BRL",
             days=self.cfg.subscription_days,
-            provider="mercadopago",
+            provider=provider,
             expires_at=expires_at,
+            age_confirmed=age_confirmed if provider == "pushinpay" else False,
         )
+        description = truncate(
+            f"{self.cfg.plan_name} ({days_label(self.cfg.subscription_days)})", 255
+        )
+
+        if provider == "pushinpay":
+            assert self.pp is not None
+            try:
+                charge = self.pp.create_pix_charge(
+                    amount_cents=self.cfg.price_brl_cents,
+                    description=description,
+                )
+            except (PushinPayError, ValueError) as exc:
+                message = getattr(exc, "message", str(exc))
+                log.error("Falha ao criar Pix na PushinPay: %s", exc)
+                self.db.cancel_order(order["id"])
+                self.safe_send(user_id, "❌ Não consegui gerar o Pix agora. Tente novamente em instantes.")
+                self.notify_admins(
+                    "⚠️ <b>Falha ao criar Pix automático</b>\n\n"
+                    f"Pedido: <code>{esc(order['id'])}</code>\nProvedor: PushinPay\n"
+                    f"Erro: {esc(message)}"
+                )
+                return
+
+            payment_id = str(charge.get("id") or "")
+            code = extract_pix_code(charge)
+            if not payment_id or not code:
+                log.error("Resposta inesperada da PushinPay: %s", charge)
+                self.db.cancel_order(order["id"])
+                self.safe_send(user_id, "❌ Não consegui gerar o Pix agora. Tente novamente em instantes.")
+                self.notify_admins(
+                    "⚠️ Resposta inesperada da PushinPay no pedido "
+                    f"<code>{esc(order['id'])}</code>."
+                )
+                return
+
+            parsed_expiry = extract_expiration_timestamp(charge)
+            if parsed_expiry and parsed_expiry > now:
+                expires_at = parsed_expiry
+            self.db.update_order_provider(
+                order["id"],
+                provider_payment_id=payment_id,
+                expires_at=expires_at,
+                provider_checked_at=now,
+            )
+            self._send_pix_payment(user_id, order["id"], code, auto=True)
+            return
+
+        assert self.mp is not None
         try:
             payment = self.mp.create_pix_payment(
                 amount_cents=self.cfg.price_brl_cents,
-                description=truncate(
-                    f"{self.cfg.plan_name} ({days_label(self.cfg.subscription_days)})", 255
-                ),
+                description=description,
                 external_reference=order["id"],
                 payer_email=f"user{user_id}@telegram.org",
                 expiration_minutes=self.cfg.pix_expiration_minutes,
@@ -915,6 +1039,8 @@ class VideoSalesBot:
             method_label = "Telegram Stars"
         elif order.get("provider") == "mercadopago":
             method_label = "Pix automático (Mercado Pago)"
+        elif order.get("provider") == "pushinpay":
+            method_label = "Pix automático (PushinPay)"
         else:
             method_label = "Pix"
         amount_label = (
@@ -1037,8 +1163,13 @@ class VideoSalesBot:
         return True, f"✅ Pagamento do pedido <code>{esc(order_id)}</code> confirmado e acesso liberado."
 
     def _cancel_provider_payment(self, order: dict[str, Any]) -> tuple[bool, str]:
-        """Cancela a cobrança no Mercado Pago, se o pedido for do Pix automático."""
-        if order.get("provider") != "mercadopago" or not order.get("provider_payment_id"):
+        """Cancela a cobrança no gateway, quando o gateway oferecer essa operação."""
+        provider = order.get("provider")
+        if provider == "pushinpay":
+            # A API da PushinPay não oferece cancelamento de cobrança pendente;
+            # o pedido é encerrado localmente e a cobrança deixa de ser consultada.
+            return True, ""
+        if provider != "mercadopago" or not order.get("provider_payment_id"):
             return True, ""
         if self.mp is None:
             return False, "cliente do Mercado Pago não configurado"
@@ -1058,7 +1189,7 @@ class VideoSalesBot:
             return False, f"Este pedido já está com status “{order['status']}”."
         cancelled, detail = self._cancel_provider_payment(order)
         if not cancelled:
-            return False, f"Não consegui cancelar no Mercado Pago: {esc(detail)}"
+            return False, f"Não consegui cancelar a cobrança no provedor: {esc(detail)}"
         if not self.db.cancel_order(order_id):
             return False, "O pedido não está mais pendente."
         self.safe_send(
@@ -1077,11 +1208,29 @@ class VideoSalesBot:
         if order.get("provider") == "mercadopago" and order.get("provider_payment_id"):
             cancelled, _detail = self._cancel_provider_payment(order)
             if not cancelled:
-                payment = self._fetch_mp_payment(order)
+                payment = self._fetch_provider_payment(order)
                 if payment is not None and str(payment.get("status")) == "approved":
                     self._complete_auto_pix(order, payment)
                     return False, "Pagamento identificado! Seu acesso foi liberado."
                 return False, "Não consegui cancelar agora. Tente novamente em instantes."
+        elif order.get("provider") == "pushinpay" and order.get("provider_payment_id"):
+            # Antes de cancelar localmente, tenta uma consulta se a janela de 1 minuto permitir.
+            if self.db.try_claim_provider_check(
+                order_id, now=int(time.time()), min_interval=PUSHINPAY_STATUS_CHECK_INTERVAL
+            ):
+                payment = self._fetch_provider_payment(order)
+                if payment is not None:
+                    status = str(payment.get("status") or "")
+                    if status == "paid":
+                        self._complete_auto_pix(order, payment)
+                        return False, "Pagamento identificado! Seu acesso foi liberado."
+                    if status == "canceled":
+                        if self.db.expire_order(order_id):
+                            self._notify_pix_expired(order, cancelled=True)
+                        return (
+                            True,
+                            f"❌ Pedido <code>{esc(order_id)}</code> cancelado. Use /start para comprar novamente.",
+                        )
         if not self.db.cancel_order(order_id):
             return False, "Este pedido já não está pendente."
         return (
@@ -1091,39 +1240,105 @@ class VideoSalesBot:
 
     # ------------------------- Pix automático: verificação de pagamento -------------------------
 
-    def _fetch_mp_payment(self, order: dict[str, Any]) -> dict[str, Any] | None:
-        if self.mp is None or not order.get("provider_payment_id"):
+    def _fetch_provider_payment(self, order: dict[str, Any]) -> dict[str, Any] | None:
+        provider = order.get("provider")
+        pid = order.get("provider_payment_id")
+        if not pid:
             return None
-        try:
-            return self.mp.get_payment(str(order["provider_payment_id"]))
-        except MercadoPagoError as exc:
-            log.warning(
-                "Falha ao consultar pagamento MP %s (pedido %s): %s",
-                order.get("provider_payment_id"), order.get("id"), exc,
-            )
-            return None
+        if provider == "mercadopago":
+            if self.mp is None:
+                return None
+            try:
+                return self.mp.get_payment(str(pid))
+            except MercadoPagoError as exc:
+                log.warning(
+                    "Falha ao consultar pagamento MP %s (pedido %s): %s",
+                    pid, order.get("id"), exc,
+                )
+                return None
+        if provider == "pushinpay":
+            if self.pp is None:
+                return None
+            try:
+                return self.pp.get_transaction(str(pid))
+            except PushinPayError as exc:
+                log.warning(
+                    "Falha ao consultar pagamento PushinPay %s (pedido %s): %s",
+                    pid, order.get("id"), exc,
+                )
+                return None
+        return None
 
     def _complete_auto_pix(self, order: dict[str, Any], payment: dict[str, Any]) -> bool:
         order_id = str(order["id"])
         payment_id = str(payment.get("id") or order.get("provider_payment_id") or "")
-        if not self.db.mark_order_paid(order_id, charge_id=f"mp-{payment_id}"):
+        prefix = "pp" if order.get("provider") == "pushinpay" else "mp"
+        if not self.db.mark_order_paid(order_id, charge_id=f"{prefix}-{payment_id}"):
             return False
         updated = self.db.get_order(order_id)
         if updated is not None:
             self.fulfill_order(updated)
         return True
 
-    def process_auto_pix_orders(self) -> None:
-        """Consulta os pedidos Pix automáticos pendentes e libera os aprovados."""
-        if not self.cfg.pix_auto or self.mp is None:
+    def _notify_pix_expired(self, order: dict[str, Any], *, cancelled: bool = False) -> None:
+        reason = "cancelado ou expirou" if cancelled else "expirou"
+        self.safe_send(
+            int(order["user_id"]),
+            f"⌛ O Pix do pedido <code>{esc(order['id'])}</code> foi {reason}. "
+            "Use /start para gerar um novo código.",
+        )
+
+    def _process_pushinpay_order(self, order: dict[str, Any], now: int) -> None:
+        order_id = str(order["id"])
+        expires_at = order.get("expires_at")
+        expired = bool(expires_at and int(expires_at) <= now)
+        if not order.get("provider_payment_id"):
+            if expired and self.db.expire_order(order_id):
+                self._notify_pix_expired(order)
             return
-        now = int(time.time())
+        # A PushinPay limita a 1 consulta por transação a cada minuto. O claim é
+        # atômico no banco e também vale para o botão "Já paguei".
+        if not self.db.try_claim_provider_check(
+            order_id, now=now, min_interval=PUSHINPAY_STATUS_CHECK_INTERVAL
+        ):
+            return
+        payment = self._fetch_provider_payment(order)
+        if payment is None:
+            # Em falha de rede/404, aguarda até 5 min após a expiração antes de encerrar.
+            if expired and now >= int(expires_at) + 300 and self.db.expire_order(order_id):
+                self._notify_pix_expired(order)
+            return
+        status = str(payment.get("status") or "")
+        if status == "paid":
+            self._complete_auto_pix(order, payment)
+        elif status == "canceled":
+            if self.db.expire_order(order_id):
+                self._notify_pix_expired(order, cancelled=True)
+        elif status in ("created", "pending"):
+            if expired and self.db.expire_order(order_id):
+                self._notify_pix_expired(order)
+        else:
+            log.warning("Status desconhecido da PushinPay %r no pedido %s", status, order_id)
+
+    def process_auto_pix_orders(self, now: int | None = None) -> None:
+        """Consulta os pedidos Pix automáticos pendentes e libera os aprovados."""
+        if not self.cfg.pix_auto:
+            return
+        now = int(time.time()) if now is None else int(now)
         for order in self.db.list_pending_auto_pix():
+            provider = order.get("provider")
+            if provider == "pushinpay":
+                if self.pp is None:
+                    continue
+                self._process_pushinpay_order(order, now)
+                continue
+            if provider != "mercadopago" or self.mp is None:
+                continue
             if not order.get("provider_payment_id"):
                 if order.get("expires_at") and int(order["expires_at"]) <= now:
                     self.db.expire_order(order["id"])
                 continue
-            payment = self._fetch_mp_payment(order)
+            payment = self._fetch_provider_payment(order)
             if payment is None:
                 continue
             status = str(payment.get("status") or "")
@@ -1131,11 +1346,7 @@ class VideoSalesBot:
                 self._complete_auto_pix(order, payment)
             elif status in ("cancelled", "rejected", "refunded", "charged_back"):
                 if self.db.expire_order(order["id"]):
-                    self.safe_send(
-                        int(order["user_id"]),
-                        f"⌛ O Pix do pedido <code>{esc(order['id'])}</code> foi cancelado ou expirou. "
-                        "Use /start para gerar um novo código.",
-                    )
+                    self._notify_pix_expired(order, cancelled=True)
             elif order.get("expires_at") and int(order["expires_at"]) <= now:
                 try:
                     self.mp.cancel_payment(str(order["provider_payment_id"]))
@@ -1146,11 +1357,7 @@ class VideoSalesBot:
                         if now < int(order["expires_at"]) + 300:
                             continue
                 if self.db.expire_order(order["id"]):
-                    self.safe_send(
-                        int(order["user_id"]),
-                        f"⌛ O Pix do pedido <code>{esc(order['id'])}</code> expirou. "
-                        "Use /start para gerar um novo código.",
-                    )
+                    self._notify_pix_expired(order)
 
     def handle_checkpix_callback(self, cb_id: str, order_id: str, user_id: int) -> None:
         order = self.db.get_order(order_id)
@@ -1165,23 +1372,29 @@ class VideoSalesBot:
                 cb_id, "Este pedido não está mais pendente. Use /start para gerar outro.", True
             )
             return
-        payment = self._fetch_mp_payment(order)
+        if order.get("provider") == "pushinpay":
+            if not self.db.try_claim_provider_check(
+                order_id, now=int(time.time()), min_interval=PUSHINPAY_STATUS_CHECK_INTERVAL
+            ):
+                self.api.answer_callback_query(
+                    cb_id,
+                    "Ainda não identificamos o pagamento. A verificação automática consulta o banco "
+                    "a cada minuto; aguarde um instante. ⏳",
+                )
+                return
+        payment = self._fetch_provider_payment(order)
         if payment is None:
             self.api.answer_callback_query(
                 cb_id, "Não consegui consultar o pagamento agora. A verificação automática continua ativa. ⏳"
             )
             return
         status = str(payment.get("status") or "")
-        if status == "approved":
+        if status in ("approved", "paid"):
             self._complete_auto_pix(order, payment)
             self.api.answer_callback_query(cb_id, "Pagamento confirmado! Acesso liberado. ✅", True)
-        elif status in ("cancelled", "rejected", "refunded", "charged_back"):
+        elif status in ("cancelled", "canceled", "rejected", "refunded", "charged_back"):
             if self.db.expire_order(order_id):
-                self.safe_send(
-                    user_id,
-                    f"⌛ O Pix do pedido <code>{esc(order_id)}</code> foi cancelado ou expirou. "
-                    "Use /start para gerar um novo código.",
-                )
+                self._notify_pix_expired(order, cancelled=True)
             self.api.answer_callback_query(cb_id, "Este Pix foi cancelado ou expirou. Gere outro em /start.", True)
         else:
             self.api.answer_callback_query(
@@ -1246,10 +1459,21 @@ class VideoSalesBot:
                 self.start_stars_purchase(user_id, user)
             elif data == "pay:pix":
                 self.api.answer_callback_query(cb_id)
+                self.request_pix_purchase(user_id, user)
+            elif data == "age_ok:pix":
+                self.api.answer_callback_query(cb_id)
                 if user_id not in self.cfg.admin_ids and self.db.has_recent_pending(user_id, "pix", 60):
-                    self.safe_send(user_id, "O código Pix que enviei acima ainda está válido. Use-o para pagar. 👆")
+                    self.safe_send(
+                        user_id, "O código Pix que enviei acima ainda está válido. Use-o para pagar. 👆"
+                    )
                     return
-                self.start_pix_purchase(user_id, user)
+                self.start_pix_purchase(user_id, user, age_confirmed=True)
+            elif data == "age_cancel":
+                self.api.answer_callback_query(cb_id, "Compra cancelada.")
+                if chat_id and message_id:
+                    self._edit_message(
+                        chat_id, message_id, "❌ Compra cancelada. Use /start quando quiser voltar."
+                    )
             elif data == "access:link":
                 ent = self.db.get_entitlement(user_id)
                 if not ent or not self._entitlement_active(ent):
@@ -1260,7 +1484,7 @@ class VideoSalesBot:
             elif data.startswith("proof:"):
                 order_id = data.split(":", 1)[1]
                 order = self.db.get_order(order_id)
-                if order is not None and order.get("provider") == "mercadopago":
+                if order is not None and order.get("provider") in ("mercadopago", "pushinpay"):
                     self.handle_checkpix_callback(cb_id, order_id, user_id)
                 else:
                     self.handle_proof_callback(cb_id, order_id, user_id, chat_id, message_id)
